@@ -16,8 +16,8 @@
     "build": 1
   },
   "tokenizers": {
-    "version": "0.23.2",
-    "build": 4
+    "version": "1.0.0",
+    "build": 1
   },
   "macos_deployment_target": "14.0"
 }
