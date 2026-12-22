@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -216,8 +217,10 @@ Status sha256_file(const std::string& path, std::string& digest) {
 
 namespace {
 
+// Shared so that the lock only ever covers a pointer: copying or destroying the
+// callable runs application code, which may use this API itself.
 std::mutex callback_mutex;
-DownloadCallback download_callback;
+std::shared_ptr<const DownloadCallback> download_callback;
 
 // Reports one model's download, however many files it takes. Silent unless
 // start() is called.
@@ -247,7 +250,7 @@ class DownloadReport {
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - begin_);
     try {
-      callback_({model_.id, model_.name, phase, elapsed, error});
+      (*callback_)({model_.id, model_.name, phase, elapsed, error});
     } catch (...) {
       // Reporting must not fail the open, nor strand callers waiting on it.
     }
@@ -256,7 +259,7 @@ class DownloadReport {
   const ModelInfo& model_;
   bool started_ = false;
   std::chrono::steady_clock::time_point begin_;
-  DownloadCallback callback_;
+  std::shared_ptr<const DownloadCallback> callback_;
 };
 
 Status ensure_file(std::string_view model, std::string_view revision,
@@ -311,8 +314,13 @@ Status ensure_file(std::string_view model, std::string_view revision,
 }  // namespace
 
 void set_download_callback(DownloadCallback callback) {
-  std::lock_guard<std::mutex> guard(callback_mutex);
-  download_callback = std::move(callback);
+  std::shared_ptr<const DownloadCallback> other;
+  if (callback) other = std::make_shared<const DownloadCallback>(std::move(callback));
+  {
+    std::lock_guard<std::mutex> guard(callback_mutex);
+    download_callback.swap(other);
+  }
+  // The previous callback is released here, outside the lock.
 }
 
 Status ensure_model(const RegistryEntry& entry, const CacheConfig& given,

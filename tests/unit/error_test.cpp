@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -430,6 +431,17 @@ void download_callback_is_optional(const fs::path& scratch) {
   download_failure(scratch / "cleared");
 }
 
+// Replacing a callback destroys what it captured, which may itself use the API.
+void download_callback_may_reenter_on_destruction() {
+  struct ClearsOnDestruction {
+    ~ClearsOnDestruction() { embed::set_download_callback({}); }
+  };
+  embed::set_download_callback(
+      [held = std::make_shared<ClearsOnDestruction>()](const embed::DownloadEvent&) {});
+  embed::set_download_callback({});
+  expect(true, "replacing a callback does not hold a lock while destroying the old one");
+}
+
 // Serves the real files, which are the only ones that pass verification.
 void download_events_on_success(const fs::path& scratch, const fs::path& real_graph,
                                 const fs::path& real_tokenizer) {
@@ -494,6 +506,7 @@ int main() {
   concurrent_open(cached_file("model.onnx"));
   download_events_on_failure(scratch);
   download_callback_is_optional(scratch);
+  download_callback_may_reenter_on_destruction();
   download_events_on_success(scratch, cached_file("model.onnx"), cached_file("tokenizer.json"));
 
   fs::remove_all(scratch);
