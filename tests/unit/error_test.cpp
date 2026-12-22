@@ -223,6 +223,23 @@ void download_failure(const fs::path& scratch) {
               embed::StatusCode::DownloadFailed, "endpoint serves nothing");
 }
 
+// A mirror's credentials go in its URL, and the message goes to logs and callers.
+void download_failure_hides_credentials(const fs::path& scratch) {
+  embed::CacheConfig config;
+  config.cache_dir = (scratch / "credentials").string();
+  config.endpoint = "file://someone:p@ssword@localhost/nothing-here";
+  embed::configure_cache(config);
+
+  embed::Embedder model;
+  const embed::Status status = embed::open(embed::ModelId::BgeSmallEnV15, {}, model);
+  expect_code(status, embed::StatusCode::DownloadFailed, "endpoint with credentials serves nothing");
+  expect(status.message.find("someone") == std::string::npos &&
+             status.message.find("ssword") == std::string::npos,
+         "the message leaves out the credentials");
+  expect(status.message.find("file://localhost/nothing-here/") != std::string::npos,
+         "the message still has the rest of the URL");
+}
+
 void digest_mismatch(const fs::path& scratch) {
   const embed::ModelInfo& info = embed::info(embed::ModelId::BgeSmallEnV15);
   const fs::path served = scratch / "wrong-bytes";
@@ -504,6 +521,7 @@ int main() {
   corrupt_tokenizer(scratch, cached_file("model.onnx"));
   load_accounting();
   concurrent_open(cached_file("model.onnx"));
+  download_failure_hides_credentials(scratch);
   download_events_on_failure(scratch);
   download_callback_is_optional(scratch);
   download_callback_may_reenter_on_destruction();

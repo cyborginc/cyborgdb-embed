@@ -76,6 +76,15 @@ std::string auth_header(const std::string& url) {
   return token.empty() ? std::string() : "Authorization: Bearer " + token;
 }
 
+// The URL without any "user:password@", for messages: they reach logs and API clients.
+std::string without_credentials(const std::string& url) {
+  const std::size_t scheme = url.find("://");
+  const std::size_t host = scheme == std::string::npos ? 0 : scheme + 3;
+  const std::string authority = url.substr(host, url.find_first_of("/?#", host) - host);
+  const std::size_t at = authority.rfind('@');
+  return at == std::string::npos ? url : url.substr(0, host) + url.substr(host + at + 1);
+}
+
 // Added in curl 7.66.0; the manylinux_2_28 image has 7.61.1 headers. The value is ABI, so declaring it is safe.
 #if LIBCURL_VERSION_NUM < 0x074200
 constexpr CURLINFO CURLINFO_RETRY_AFTER = static_cast<CURLINFO>(CURLINFO_OFF_T + 57);
@@ -133,7 +142,7 @@ Attempt download_once(const std::string& url, const fs::path& destination) {
   std::error_code ignored;
   fs::remove(destination, ignored);
   const std::string detail = error[0] != '\0' ? error.data() : curl_easy_strerror(code);
-  Attempt failed{{StatusCode::DownloadFailed, url + ": " + detail}};
+  Attempt failed{{StatusCode::DownloadFailed, without_credentials(url) + ": " + detail}};
   failed.transient = http == 429 || http >= 500 || code == CURLE_OPERATION_TIMEDOUT ||
                      code == CURLE_COULDNT_CONNECT || code == CURLE_COULDNT_RESOLVE_HOST ||
                      code == CURLE_SEND_ERROR || code == CURLE_RECV_ERROR ||
