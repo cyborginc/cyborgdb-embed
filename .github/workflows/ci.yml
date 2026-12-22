@@ -65,8 +65,9 @@ jobs:
             "-DCMAKE_EXE_LINKER_FLAGS=--ld-path=$MAMBA_ROOT_PREFIX/envs/ld64/bin/ld"
           cmake --build build-ld64 --target size_probe -j
 
+      # The error tests read cached model files from here, and skip cases without them.
       - name: golden vectors
-        run: ctest --test-dir build --output-on-failure
+        run: CYBORGDB_EMBED_CACHE="$HOME/.cache/cyborgdb-embed" ctest --test-dir build --output-on-failure
 
       # Almost all of this is ONNX Runtime, so it moves when its build flags do.
       - name: consumer footprint

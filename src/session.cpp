@@ -34,12 +34,8 @@ Status load_session(const RegistryEntry& entry, Provider provider,
   }
 
   std::string graph;
-  if (Status status = ensure_graph(entry, config, graph); !status) {
-    return status;
-  }
-
   std::string tokenizer_json;
-  if (Status status = ensure_tokenizer(entry, config, tokenizer_json); !status) {
+  if (Status status = ensure_model(entry, config, graph, tokenizer_json); !status) {
     return status;
   }
 

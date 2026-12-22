@@ -10,8 +10,10 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <random>
 #include <thread>
+#include <utility>
 
 namespace cyborgdb::embed::detail {
 namespace {
@@ -214,9 +216,53 @@ Status sha256_file(const std::string& path, std::string& digest) {
 
 namespace {
 
+std::mutex callback_mutex;
+DownloadCallback download_callback;
+
+// Reports one model's download, however many files it takes. Silent unless
+// start() is called.
+class DownloadReport {
+ public:
+  explicit DownloadReport(const ModelInfo& model) : model_(model) {}
+
+  void start() {
+    if (started_) return;
+    started_ = true;
+    begin_ = std::chrono::steady_clock::now();
+    {
+      std::lock_guard<std::mutex> guard(callback_mutex);
+      callback_ = download_callback;
+    }
+    send(DownloadPhase::Started, {});
+  }
+
+  void end(const Status& status) {
+    if (!started_) return;
+    send(status.ok() ? DownloadPhase::Finished : DownloadPhase::Failed, status.message);
+  }
+
+ private:
+  void send(DownloadPhase phase, std::string_view error) const {
+    if (!callback_) return;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - begin_);
+    try {
+      callback_({model_.id, model_.name, phase, elapsed, error});
+    } catch (...) {
+      // Reporting must not fail the open, nor strand callers waiting on it.
+    }
+  }
+
+  const ModelInfo& model_;
+  bool started_ = false;
+  std::chrono::steady_clock::time_point begin_;
+  DownloadCallback callback_;
+};
+
 Status ensure_file(std::string_view model, std::string_view revision,
                    std::string_view repo_path, std::string_view expected,
-                   const CacheConfig& config, const std::string& path) {
+                   const CacheConfig& config, const std::string& path,
+                   DownloadReport& report) {
   if (fs::exists(path)) return {};
 
   if (config.offline) {
@@ -243,6 +289,7 @@ Status ensure_file(std::string_view model, std::string_view revision,
       fs::remove(path, ignored);
     }
   } partial{path + ".partial-" + unique_suffix()};
+  report.start();
   if (Status status = download(url, partial.path); !status) return status;
 
   std::string digest;
@@ -263,21 +310,26 @@ Status ensure_file(std::string_view model, std::string_view revision,
 
 }  // namespace
 
-Status ensure_graph(const RegistryEntry& entry, const CacheConfig& given,
-                    std::string& path) {
-  const CacheConfig config = resolved_config(given);
-  path = cached_graph_path(entry, config);
-  return ensure_file(entry.info.name, entry.info.revision, entry.onnx_path,
-                     entry.onnx_sha256, config, path);
+void set_download_callback(DownloadCallback callback) {
+  std::lock_guard<std::mutex> guard(callback_mutex);
+  download_callback = std::move(callback);
 }
 
-Status ensure_tokenizer(const RegistryEntry& entry, const CacheConfig& given,
-                        std::string& path) {
+Status ensure_model(const RegistryEntry& entry, const CacheConfig& given,
+                    std::string& graph, std::string& tokenizer) {
   const CacheConfig config = resolved_config(given);
-  path = (fs::path(cached_graph_path(entry, config)).parent_path() / "tokenizer.json")
-             .string();
-  return ensure_file(entry.info.name, entry.info.revision, "tokenizer.json",
-                     entry.tokenizer_sha256, config, path);
+  graph = cached_graph_path(entry, config);
+  tokenizer = (fs::path(graph).parent_path() / "tokenizer.json").string();
+
+  DownloadReport report(entry.info);
+  Status status = ensure_file(entry.info.name, entry.info.revision, entry.onnx_path,
+                              entry.onnx_sha256, config, graph, report);
+  if (status) {
+    status = ensure_file(entry.info.name, entry.info.revision, "tokenizer.json",
+                         entry.tokenizer_sha256, config, tokenizer, report);
+  }
+  report.end(status);
+  return status;
 }
 
 }  // namespace cyborgdb::embed::detail

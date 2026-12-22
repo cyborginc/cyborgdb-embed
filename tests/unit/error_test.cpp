@@ -12,8 +12,11 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace embed = cyborgdb::embed;
@@ -370,6 +373,101 @@ void concurrent_open(const fs::path& real_graph) {
   expect(after.shared > before.shared, "the rest share the loaded session");
 }
 
+struct Reported {
+  embed::DownloadPhase phase;
+  std::string name;
+  std::string error;
+  std::chrono::milliseconds elapsed;
+};
+
+// Records what the callback is told for as long as it is in scope.
+class Recorder {
+ public:
+  Recorder() {
+    embed::set_download_callback([this](const embed::DownloadEvent& event) {
+      std::lock_guard<std::mutex> guard(mutex_);
+      events_.push_back({event.phase, std::string(event.name), std::string(event.error), event.elapsed});
+    });
+  }
+  ~Recorder() { embed::set_download_callback({}); }
+
+  std::vector<Reported> take() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return std::exchange(events_, {});
+  }
+
+ private:
+  std::mutex mutex_;
+  std::vector<Reported> events_;
+};
+
+void expect_download(const std::vector<Reported>& events, embed::DownloadPhase end, const char* what) {
+  const std::string name(embed::info(embed::ModelId::BgeSmallEnV15).name);
+  expect(events.size() == 2, what);
+  if (events.size() != 2) return;
+  expect(events[0].phase == embed::DownloadPhase::Started && events[1].phase == end, what);
+  expect(events[0].name == name && events[1].name == name, "events name the model");
+  expect(events[0].error.empty(), "a start has no error");
+  expect(events[1].error.empty() == (end == embed::DownloadPhase::Finished), "only a failure has an error");
+  expect(events[1].elapsed >= events[0].elapsed, "the end is no earlier than the start");
+}
+
+void download_events_on_failure(const fs::path& scratch) {
+  Recorder recorder;
+  offline_miss(scratch / "events");
+  expect(recorder.take().empty(), "an offline miss reports nothing");
+  download_failure(scratch / "events");
+  expect_download(recorder.take(), embed::DownloadPhase::Failed, "a failed download is reported");
+  digest_mismatch(scratch / "events");
+  expect_download(recorder.take(), embed::DownloadPhase::Failed, "a digest mismatch is reported");
+}
+
+// Runs with a callback that throws, and with none.
+void download_callback_is_optional(const fs::path& scratch) {
+  embed::set_download_callback([](const embed::DownloadEvent&) { throw std::runtime_error("callback"); });
+  download_failure(scratch / "throwing");
+  embed::set_download_callback({});
+  download_failure(scratch / "cleared");
+}
+
+// Serves the real files, which are the only ones that pass verification.
+void download_events_on_success(const fs::path& scratch, const fs::path& real_graph,
+                                const fs::path& real_tokenizer) {
+  if (real_graph.empty() || real_tokenizer.empty()) return;
+  const embed::ModelInfo& info = embed::info(embed::ModelId::BgeSmallEnV15);
+  embed::CacheConfig config;
+  config.cache_dir = (scratch / "events-cache").string();
+  config.endpoint = fake_endpoint(scratch / "events-served", info, "");
+  const fs::path served = scratch / "events-served" / std::string(info.name) / "resolve" /
+                          std::string(info.revision);
+  fs::copy_file(real_graph, served / "onnx" / "model.onnx", fs::copy_options::overwrite_existing);
+  fs::copy_file(real_tokenizer, served / "tokenizer.json");
+  embed::configure_cache(config);
+
+  Recorder recorder;
+  std::vector<std::thread> threads;
+  std::atomic<int> opened{0};
+  for (int i = 0; i < 4; ++i) {
+    threads.emplace_back([&] {
+      embed::Embedder model;
+      if (embed::open(embed::ModelId::BgeSmallEnV15, {}, model)) opened.fetch_add(1);
+    });
+  }
+  for (auto& thread : threads) thread.join();
+  expect(opened.load() == 4, "every concurrent caller gets the downloaded model");
+  expect_download(recorder.take(), embed::DownloadPhase::Finished,
+                  "two missing files and concurrent opens are one download");
+
+  embed::Embedder model;
+  expect(embed::open(embed::ModelId::BgeSmallEnV15, {}, model).ok(), "the cached model opens");
+  expect(recorder.take().empty(), "a cached model reports nothing");
+  model = {};
+
+  fs::remove(seed_cache(config.cache_dir, info) / "tokenizer.json");
+  expect(embed::open(embed::ModelId::BgeSmallEnV15, {}, model).ok(), "a missing tokenizer is fetched");
+  expect_download(recorder.take(), embed::DownloadPhase::Finished, "one missing file is a download");
+}
+
 }  // namespace
 
 int main() {
@@ -394,6 +492,9 @@ int main() {
   corrupt_tokenizer(scratch, cached_file("model.onnx"));
   load_accounting();
   concurrent_open(cached_file("model.onnx"));
+  download_events_on_failure(scratch);
+  download_callback_is_optional(scratch);
+  download_events_on_success(scratch, cached_file("model.onnx"), cached_file("tokenizer.json"));
 
   fs::remove_all(scratch);
   std::printf("%d checks, %d failed\n", checks, failures);
