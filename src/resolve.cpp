@@ -10,8 +10,11 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <random>
 #include <thread>
+#include <utility>
 
 namespace cyborgdb::embed::detail {
 namespace {
@@ -73,6 +76,15 @@ std::string auth_header(const std::string& url) {
   return token.empty() ? std::string() : "Authorization: Bearer " + token;
 }
 
+// The URL without any "user:password@", for messages: they reach logs and API clients.
+std::string without_credentials(const std::string& url) {
+  const std::size_t scheme = url.find("://");
+  const std::size_t host = scheme == std::string::npos ? 0 : scheme + 3;
+  const std::string authority = url.substr(host, url.find_first_of("/?#", host) - host);
+  const std::size_t at = authority.rfind('@');
+  return at == std::string::npos ? url : url.substr(0, host) + url.substr(host + at + 1);
+}
+
 // Added in curl 7.66.0; the manylinux_2_28 image has 7.61.1 headers. The value is ABI, so declaring it is safe.
 #if LIBCURL_VERSION_NUM < 0x074200
 constexpr CURLINFO CURLINFO_RETRY_AFTER = static_cast<CURLINFO>(CURLINFO_OFF_T + 57);
@@ -130,7 +142,7 @@ Attempt download_once(const std::string& url, const fs::path& destination) {
   std::error_code ignored;
   fs::remove(destination, ignored);
   const std::string detail = error[0] != '\0' ? error.data() : curl_easy_strerror(code);
-  Attempt failed{{StatusCode::DownloadFailed, url + ": " + detail}};
+  Attempt failed{{StatusCode::DownloadFailed, without_credentials(url) + ": " + detail}};
   failed.transient = http == 429 || http >= 500 || code == CURLE_OPERATION_TIMEDOUT ||
                      code == CURLE_COULDNT_CONNECT || code == CURLE_COULDNT_RESOLVE_HOST ||
                      code == CURLE_SEND_ERROR || code == CURLE_RECV_ERROR ||
@@ -214,9 +226,55 @@ Status sha256_file(const std::string& path, std::string& digest) {
 
 namespace {
 
+// Shared so that the lock only ever covers a pointer: copying or destroying the
+// callable runs application code, which may use this API itself.
+std::mutex callback_mutex;
+std::shared_ptr<const DownloadCallback> download_callback;
+
+// Reports one model's download, however many files it takes. Silent unless
+// start() is called.
+class DownloadReport {
+ public:
+  explicit DownloadReport(const ModelInfo& model) : model_(model) {}
+
+  void start() {
+    if (started_) return;
+    started_ = true;
+    begin_ = std::chrono::steady_clock::now();
+    {
+      std::lock_guard<std::mutex> guard(callback_mutex);
+      callback_ = download_callback;
+    }
+    send(DownloadPhase::Started, {});
+  }
+
+  void end(const Status& status) {
+    if (!started_) return;
+    send(status.ok() ? DownloadPhase::Finished : DownloadPhase::Failed, status.message);
+  }
+
+ private:
+  void send(DownloadPhase phase, std::string_view error) const {
+    if (!callback_) return;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - begin_);
+    try {
+      (*callback_)({model_.id, model_.name, phase, elapsed, error});
+    } catch (...) {
+      // Reporting must not fail the open, nor strand callers waiting on it.
+    }
+  }
+
+  const ModelInfo& model_;
+  bool started_ = false;
+  std::chrono::steady_clock::time_point begin_;
+  std::shared_ptr<const DownloadCallback> callback_;
+};
+
 Status ensure_file(std::string_view model, std::string_view revision,
                    std::string_view repo_path, std::string_view expected,
-                   const CacheConfig& config, const std::string& path) {
+                   const CacheConfig& config, const std::string& path,
+                   DownloadReport& report) {
   if (fs::exists(path)) return {};
 
   if (config.offline) {
@@ -243,6 +301,7 @@ Status ensure_file(std::string_view model, std::string_view revision,
       fs::remove(path, ignored);
     }
   } partial{path + ".partial-" + unique_suffix()};
+  report.start();
   if (Status status = download(url, partial.path); !status) return status;
 
   std::string digest;
@@ -263,21 +322,31 @@ Status ensure_file(std::string_view model, std::string_view revision,
 
 }  // namespace
 
-Status ensure_graph(const RegistryEntry& entry, const CacheConfig& given,
-                    std::string& path) {
-  const CacheConfig config = resolved_config(given);
-  path = cached_graph_path(entry, config);
-  return ensure_file(entry.info.name, entry.info.revision, entry.onnx_path,
-                     entry.onnx_sha256, config, path);
+void set_download_callback(DownloadCallback callback) {
+  std::shared_ptr<const DownloadCallback> other;
+  if (callback) other = std::make_shared<const DownloadCallback>(std::move(callback));
+  {
+    std::lock_guard<std::mutex> guard(callback_mutex);
+    download_callback.swap(other);
+  }
+  // The previous callback is released here, outside the lock.
 }
 
-Status ensure_tokenizer(const RegistryEntry& entry, const CacheConfig& given,
-                        std::string& path) {
+Status ensure_model(const RegistryEntry& entry, const CacheConfig& given,
+                    std::string& graph, std::string& tokenizer) {
   const CacheConfig config = resolved_config(given);
-  path = (fs::path(cached_graph_path(entry, config)).parent_path() / "tokenizer.json")
-             .string();
-  return ensure_file(entry.info.name, entry.info.revision, "tokenizer.json",
-                     entry.tokenizer_sha256, config, path);
+  graph = cached_graph_path(entry, config);
+  tokenizer = (fs::path(graph).parent_path() / "tokenizer.json").string();
+
+  DownloadReport report(entry.info);
+  Status status = ensure_file(entry.info.name, entry.info.revision, entry.onnx_path,
+                              entry.onnx_sha256, config, graph, report);
+  if (status) {
+    status = ensure_file(entry.info.name, entry.info.revision, "tokenizer.json",
+                         entry.tokenizer_sha256, config, tokenizer, report);
+  }
+  report.end(status);
+  return status;
 }
 
 }  // namespace cyborgdb::embed::detail

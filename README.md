@@ -155,6 +155,16 @@ export CYBORGDB_EMBED_OFFLINE=1
 
 `CYBORGDB_EMBED_OFFLINE`, set to any non-empty value, turns a cache miss into `NotCached` instead of a download. `CYBORGDB_EMBED_ENDPOINT` overrides the download host. `CacheConfig` sets the same things in code.
 
+A download makes the first `open` slow. `set_download_callback` reports when one starts and how it ends, so an application can log it:
+
+```cpp
+embed::set_download_callback([](const embed::DownloadEvent& event) {
+  if (event.phase == embed::DownloadPhase::Started) {
+    std::clog << "downloading " << event.name << "\n";
+  }
+});
+```
+
 ## Platform support
 
 CPU execution is supported today. CoreML and CUDA are planned for future releases.

@@ -3,8 +3,10 @@
 #ifndef CYBORGDB_EMBED_HPP
 #define CYBORGDB_EMBED_HPP
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -212,6 +214,36 @@ struct CacheConfig {
 
 // Call before the first open. Defaults come from the environment.
 Status configure_cache(const CacheConfig&);
+
+enum class DownloadPhase {
+  Started,
+  Finished,  // every missing file is downloaded, verified and in the cache
+  Failed,
+};
+
+// The views are valid only during the callback.
+struct DownloadEvent {
+  ModelId model;
+  std::string_view name;              // as in ModelInfo
+  DownloadPhase phase;
+  std::chrono::milliseconds elapsed;  // since Started
+  std::string_view error;             // empty unless Failed
+};
+
+using DownloadCallback = std::function<void(const DownloadEvent&)>;
+
+// Reports model downloads, which otherwise look like a slow open. One Started
+// and then one Finished or Failed per model, however many files it is missing;
+// a cached model or an offline miss reports nothing.
+//
+// Process-wide. An empty callback clears it. A download already running keeps
+// the callback it started with, so whatever that captures must outlive it.
+//
+// Runs on the thread that is opening the model, and may run on several at once
+// for different models. It holds up that open, so return quickly, and do not
+// open the same model from it: that would wait on itself. Exceptions are
+// swallowed.
+void set_download_callback(DownloadCallback);
 
 // ---------------------------------------------------------------------------
 // Loaded models

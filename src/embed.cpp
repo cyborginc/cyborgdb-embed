@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <utility>
 
 #include "session_store.hpp"
 #include "ort_api.hpp"
 #include "registry_generated.hpp"
+#include "resolve.hpp"
 #include "session.hpp"
 
 namespace cyborgdb::embed {
@@ -170,6 +172,10 @@ Status configure_runtime(const RuntimeConfig& config) {
 
 Status configure_cache(const CacheConfig& config) {
   return detail::SessionStore::instance().configure(config);
+}
+
+void set_download_callback(DownloadCallback callback) {
+  detail::set_download_callback(std::move(callback));
 }
 
 std::vector<LoadedModel> loaded_models() {
