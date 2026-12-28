@@ -2,7 +2,7 @@
 
 Text embedding in C++, numerically equivalent to `sentence-transformers`.
 
-`cyborgdb-embed` is a static C++ library built on ONNX Runtime, with no Python runtime or shared-library dependencies.
+`cyborgdb-embed` is a static C++ library built on ONNX Runtime, with no Python runtime dependency.
 
 ## Quick start
 
@@ -11,8 +11,8 @@ include(FetchContent)
 
 FetchContent_Declare(
   cyborgdb_embed
-  GIT_REPOSITORY https://github.com/cyborg/cyborgdb-embed.git
-  GIT_TAG v0.2.0
+  GIT_REPOSITORY https://github.com/cyborginc/cyborgdb-embed.git
+  GIT_TAG v0.3.0
 )
 
 FetchContent_MakeAvailable(cyborgdb_embed)
@@ -20,7 +20,7 @@ FetchContent_MakeAvailable(cyborgdb_embed)
 target_link_libraries(your_target PRIVATE cyborgdb::embed)
 ```
 
-Dependencies are linked statically. Linux builds require `libcurl` and OpenSSL development headers (`libcurl4-openssl-dev` and `libssl-dev` on Debian/Ubuntu).
+ONNX Runtime and the tokenizer are linked statically; `libcurl`, OpenSSL and zlib come from the system. Linux builds require their development headers (`libcurl4-openssl-dev`, `libssl-dev` and `zlib1g-dev` on Debian/Ubuntu).
 
 ```cpp
 #include <cyborgdb_embed/embed.hpp>
